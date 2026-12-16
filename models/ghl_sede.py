@@ -130,7 +130,16 @@ class GHLSede(models.Model):
             client.list_events(self.ghl_calendar_id, start_ms, end_ms)
         except GHLApiError as exc:
             raise UserError(f"Falló la conexión con GHL: {exc}") from exc
-        raise UserError("Conexión exitosa con GHL.")  # usado como mensaje informativo
+        return {
+            "type": "ir.actions.client",
+            "tag": "display_notification",
+            "params": {
+                "title": "GHL",
+                "message": "Conexión exitosa con GHL.",
+                "type": "success",
+                "sticky": False,
+            },
+        }
 
     def action_sync_now(self):
         self.ensure_one()

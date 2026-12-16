@@ -15,6 +15,19 @@ _logger = logging.getLogger(__name__)
 # misma corrida del cron (evita loops).
 GHL_SYNC_CONTEXT_KEY = "ghl_sync_write"
 
+# Contexto para toda escritura que viene de la sincronización con GHL.
+# Además de evitar loops, apaga los correos estándar de Odoo Calendar:
+# sin esto, cada cita futura creada manda invitación (con .ics) al
+# vendedor y al contacto de GHL, y cada write que incluya "start" manda
+# "cambio de fecha" a todos los asistentes en CADA corrida del cron.
+GHL_SYNC_CONTEXT = {
+    GHL_SYNC_CONTEXT_KEY: True,
+    "no_mail_to_attendees": True,
+    "mail_create_nosubscribe": True,
+    "mail_notrack": True,
+    "tracking_disable": True,
+}
+
 
 class CalendarEvent(models.Model):
     _inherit = "calendar.event"
@@ -226,7 +239,7 @@ class CalendarEvent(models.Model):
 
             if status in ("cancelled", "canceled", "invalid"):
                 if odoo_event:
-                    odoo_event.with_context(**{GHL_SYNC_CONTEXT_KEY: True}).unlink()
+                    odoo_event.with_context(**GHL_SYNC_CONTEXT).unlink()
                     log_lines.append(f"Borrada en Odoo (cancelada en GHL): {ghl_id}")
                 continue
 
@@ -242,7 +255,7 @@ class CalendarEvent(models.Model):
                 vals = self._ghl_sede_map_ghl_event_to_odoo_vals(
                     sede, client, ghl_event, vendor, current_shift
                 )
-                new_event = self.sudo().with_context(**{GHL_SYNC_CONTEXT_KEY: True}).create(vals)
+                new_event = self.sudo().with_context(**GHL_SYNC_CONTEXT).create(vals)
                 vendor_name = vendor.name if vendor else "(sin fallback_user_id configurado)"
                 log_lines.append(
                     f"Creada en Odoo desde GHL (sede {sede.name}, turno {current_shift}, "
@@ -270,7 +283,9 @@ class CalendarEvent(models.Model):
                     f"reasignado a {vendor_name}"
                 )
 
-            odoo_event.with_context(**{GHL_SYNC_CONTEXT_KEY: True}).write(vals)
+            vals = self._ghl_sede_changed_vals(odoo_event, vals)
+            if vals:
+                odoo_event.with_context(**GHL_SYNC_CONTEXT).write(vals)
 
         orphan_domain = [
             ("ghl_sede_id", "=", sede.id),
@@ -285,7 +300,39 @@ class CalendarEvent(models.Model):
                 f"Borrando en Odoo {len(orphans)} evento(s) ya no presentes en GHL: "
                 f"{orphans.mapped('ghl_event_id')}"
             )
-            orphans.with_context(**{GHL_SYNC_CONTEXT_KEY: True}).unlink()
+            orphans.with_context(**GHL_SYNC_CONTEXT).unlink()
+
+    @api.model
+    def _ghl_sede_changed_vals(self, odoo_event, vals):
+        """
+        Devuelve solo los vals que realmente cambian respecto a lo que ya
+        tiene la cita en Odoo, para no reescribir en cada corrida del cron
+        campos idénticos (fechas, nombre, descripción...). ghl_last_sync se
+        actualiza solo si hay algún otro cambio.
+        """
+        changed = {}
+        for key, value in vals.items():
+            if key == "ghl_last_sync":
+                continue
+            field = odoo_event._fields.get(key)
+            if field is None or field.type in ("one2many", "many2many"):
+                changed[key] = value
+                continue
+            current = odoo_event[key]
+            if field.type == "many2one":
+                current = current.id or False
+            elif field.type == "html":
+                current = str(current or "")
+                value_cmp = str(value or "")
+                if current.replace("<p>", "").replace("</p>", "").replace("<br>", "\n").strip() == value_cmp.strip():
+                    continue
+                changed[key] = value
+                continue
+            if current != value:
+                changed[key] = value
+        if changed and "ghl_last_sync" in vals:
+            changed["ghl_last_sync"] = vals["ghl_last_sync"]
+        return changed
 
     @api.model
     def _ghl_sede_map_ghl_event_to_odoo_vals(
